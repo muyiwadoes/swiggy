@@ -1,0 +1,140 @@
+pipeline {
+    agent any
+
+    tools {
+        jdk 'jdk17'
+        nodejs 'node20'
+    }
+
+    environment {
+        SCANNER_HOME = tool 'sonar-scanner'
+
+        // Change this namespace when using a different Docker Hub account.
+        DOCKERHUB_NAMESPACE = 'topnuch'
+        IMAGE_NAME = 'swiggy'
+        IMAGE_TAG = 'latest'
+
+        // Create a Jenkins Username with password credential using this ID.
+        DOCKERHUB_CREDENTIALS = 'docker-hub-credentials'
+    }
+
+    stages {
+        stage('Clean Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+
+        stage('Checkout from Git') {
+            steps {
+                git 'https://github.com/muyiwadoes/swiggy.git'
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('sonar-server') {
+                    sh '''
+                        $SCANNER_HOME/bin/sonar-scanner \
+                            -Dsonar.projectName=Swiggy \
+                            -Dsonar.projectKey=Swiggy
+                    '''
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 1, unit: 'HOURS') {
+                    waitForQualityGate(
+                        abortPipeline: false,
+                        credentialsId: 'sonar-token'
+                    )
+                }
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh 'npm ci'
+            }
+        }
+
+        stage('OWASP FS Scan') {
+            steps {
+                dependencyCheck(
+                    additionalArguments: '--scan ./ --disableYarnAudit --disableNodeAudit',
+                    odcInstallation: 'DP-Check'
+                )
+                dependencyCheckPublisher(
+                    pattern: '**/dependency-check-report.xml'
+                )
+            }
+        }
+
+        stage('Trivy FS Scan') {
+            steps {
+                sh 'trivy fs . > trivyfs.txt'
+            }
+        }
+
+        stage('Docker Build & Push') {
+            steps {
+                script {
+                    withDockerRegistry(
+                        credentialsId: "${DOCKERHUB_CREDENTIALS}",
+                        toolName: 'docker'
+                    ) {
+                        sh '''
+                            IMAGE="$DOCKERHUB_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG"
+
+                            docker build -t "$IMAGE" .
+                            docker push "$IMAGE"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            steps {
+                script {
+                    withDockerRegistry(
+                        credentialsId: "${DOCKERHUB_CREDENTIALS}",
+                        toolName: 'docker'
+                    ) {
+                        sh '''
+                            IMAGE="$DOCKERHUB_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG"
+                            trivy image "$IMAGE" > trivy.txt
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Deploy Fresh Container') {
+            steps {
+                script {
+                    withDockerRegistry(
+                        credentialsId: "${DOCKERHUB_CREDENTIALS}",
+                        toolName: 'docker'
+                    ) {
+                        sh '''
+                            IMAGE="$DOCKERHUB_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG"
+
+                            docker pull "$IMAGE"
+
+                            docker rm -f swiggy >/dev/null 2>&1 || true
+
+                            docker run -d \
+                                --name swiggy \
+                                --restart unless-stopped \
+                                -p 3000:80 \
+                                "$IMAGE"
+                        '''
+                    }
+                }
+            }
+        }
+    }
+}
